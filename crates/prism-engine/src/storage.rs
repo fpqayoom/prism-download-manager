@@ -47,7 +47,7 @@ fn allocate(file: &File, size: u64) -> io::Result<()> {
         let _ = set_sparse(file, true);
         file.set_len(size)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use rustix::fs::{FallocateFlags, fallocate};
         match fallocate(file, FallocateFlags::empty(), 0, size) {
@@ -57,7 +57,7 @@ fn allocate(file: &File, size: u64) -> io::Result<()> {
             Err(_) => file.set_len(size),
         }
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         file.set_len(size)
     }
@@ -532,6 +532,7 @@ mod tests {
         // Linux reserved the whole file up front (#207): nothing more is needed. The sparse file
         // on Windows holds only the written megabyte and needs the rest. (APFS reports the file
         // as fully allocated: nothing more there either.)
+
         if cfg!(target_os = "linux") {
             assert_eq!(needed, 0);
         } else if cfg!(windows) {
