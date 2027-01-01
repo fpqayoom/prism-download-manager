@@ -1,0 +1,18 @@
+[package]
+name = "prism-android"
+description = "JNI bridge to the Prism download engine for Android."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+prism-engine = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+# Must be the version rustls-platform-verifier uses: its `Env` crosses the crate boundary.
+jni = "=0.22.4"
+rustls-platform-verifier = "0.7.1"
