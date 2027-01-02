@@ -11,11 +11,12 @@
     <application
         android:allowBackup="false"
         android:label="Prism"
-        android:theme="@android:style/Theme.DeviceDefault">
+        android:theme="@style/Theme.Prism">
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -26,5 +27,12 @@
             android:name=".DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Hands completed files to other apps, one granted URI at a time. -->
+        <provider
+            android:name=".FilesProvider"
+            android:authorities="com.prism.engine.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
