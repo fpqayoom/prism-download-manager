@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -37,6 +38,8 @@ class DownloadService : Service() {
         val total: Long?,
         val speed: Long,
         val error: String?,
+        val errorCode: String? = null,
+        val contentType: String? = null,
     )
 
     private val worker = Executors.newSingleThreadScheduledExecutor()
@@ -118,28 +121,47 @@ class DownloadService : Service() {
             val dir = getExternalFilesDir(null) ?: error("external files directory unavailable")
             val destination = JSONObject().put("dir", dir.absolutePath)
             intent.getStringExtra(EXTRA_FILE_NAME)?.let { destination.put("file_name", it) }
-            val request = JSONObject().put("url", url).put("destination", destination)
-            JSONObject().put("request", request).also { writeRecord(key, it) }
+            JSONObject().put("request", JSONObject().put("url", url).put("destination", destination))
+        }
+        val request = record.getJSONObject("request")
+        if (intent.getBooleanExtra(EXTRA_ALLOW_HTML, false)) {
+            request.put("allow_html", true)
+            record.remove("resume")
+        }
+        record.remove("error_code")
+        record.remove("error_message")
+        writeRecord(key, record)
+
+        if (!request.optBoolean("allow_html") && LinkRouter.needsExtractor(request.getString("url"))) {
+            fail(key, ERROR_NEEDS_EXTRACTOR, "Requires media extractor (not a direct file link)")
+            return
         }
 
         statuses[key] = Status(
             state = "probing",
-            fileName = record.optString("file_name").ifEmpty { null },
+            fileName = record.textOrNull("file_name"),
             downloaded = record.optLong("downloaded"),
             total = record.optLong("total").takeIf { it > 0 },
             speed = 0,
             error = null,
+            contentType = record.textOrNull("content_type"),
         )
         try {
             NativeEngine.init(applicationContext)
-            val resume = record.optString("resume").ifEmpty { null }
-            active[key] = NativeEngine.start(record.getJSONObject("request").toString(), resume)
+            active[key] = NativeEngine.start(request.toString(), record.textOrNull("resume"))
         } catch (e: Exception) {
-            statuses[key]?.let { statuses[key] = it.copy(state = "failed", error = e.message) }
-            throw e
+            fail(key, ERROR_START, e.message ?: "The download could not be started")
+            return
         }
         // Released when idle; the timeout only guards against a leak.
         wakeLock.acquire(WAKE_LOCK_LIMIT_MS)
+    }
+
+    /** Keeps the reason in the record, from which the UI shows it, also after a restart. */
+    private fun fail(key: String, code: String, message: String) {
+        statuses.remove(key)
+        val record = readRecord(key) ?: return
+        writeRecord(key, record.put("error_code", code).put("error_message", message))
     }
 
     private fun pause(key: String) {
@@ -179,26 +201,31 @@ class DownloadService : Service() {
             downloaded += snapshot.getLong("downloaded")
             if (snapshot.isNull("total")) totalKnown = false else total += snapshot.getLong("total")
 
+            status.optJSONObject("meta")?.let { saveMetadata(key, it) }
+            val record = readRecord(key)
             statuses[key] = Status(
                 state = snapshot.getString("state"),
-                fileName = if (snapshot.isNull("file_name")) null else snapshot.getString("file_name"),
+                fileName = snapshot.textOrNull("file_name") ?: record?.textOrNull("file_name"),
                 downloaded = snapshot.getLong("downloaded"),
                 total = if (snapshot.isNull("total")) null else snapshot.getLong("total"),
                 speed = snapshot.getLong("speed"),
-                error = if (status.isNull("error")) null else status.get("error").toString(),
+                error = null,
+                contentType = record?.textOrNull("content_type"),
             )
 
+            val completed = status.optJSONObject("completed")
+            val error = status.optJSONObject("error")
             when {
-                !status.isNull("completed") -> {
-                    recordFile(key).delete()
-                    statuses.remove(key)
+                completed != null -> {
+                    finish(key, File(completed.getString("path")))
                     release(key, id)
                 }
-                !status.isNull("error") -> {
-                    Log.w(TAG, "download $key failed: ${status.get("error")}")
+                error != null -> {
+                    val code = error.getString("kind")
+                    Log.w(TAG, "download $key failed: $error")
                     // The record stays, so the download can be retried.
-                    saveResume(key, NativeEngine.checkpoint(id))
-                    statuses[key]?.let { statuses[key] = it.copy(state = "failed", speed = 0) }
+                    if (code != ERROR_WEB_PAGE) saveResume(key, NativeEngine.checkpoint(id))
+                    fail(key, code, error.getString("message"))
                     release(key, id)
                 }
                 ticks % CHECKPOINT_TICKS == 0 -> saveResume(key, NativeEngine.checkpoint(id))
@@ -211,6 +238,29 @@ class DownloadService : Service() {
             val percent = if (totalKnown && total > 0) (downloaded * 100 / total).toInt() else -1
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, notification(percent))
+        }
+    }
+
+    private fun saveMetadata(key: String, meta: JSONObject) {
+        val record = readRecord(key) ?: return
+        if (record.textOrNull("final_url") == meta.textOrNull("final_url")) return
+        for (name in listOf("content_type", "final_url", "status_code", "file_name")) {
+            if (!meta.isNull(name)) record.put(name, meta.get(name))
+        }
+        writeRecord(key, record)
+    }
+
+    /** Last check: a page served under another type, or by a later answer, is not a download. */
+    private fun finish(key: String, file: File) {
+        val record = readRecord(key)
+        val allowHtml = record?.getJSONObject("request")?.optBoolean("allow_html") == true
+        if (!allowHtml && LinkRouter.looksLikeHtml(file)) {
+            file.delete()
+            record?.let { writeRecord(key, it.apply { remove("resume") }) }
+            fail(key, ERROR_WEB_PAGE, "The server sent a web page instead of the file")
+        } else {
+            statuses.remove(key)
+            recordFile(key).delete()
         }
     }
 
@@ -309,6 +359,11 @@ class DownloadService : Service() {
         const val EXTRA_KEY = "key"
         const val EXTRA_URL = "url"
         const val EXTRA_FILE_NAME = "file_name"
+        const val EXTRA_ALLOW_HTML = "allow_html"
+
+        const val ERROR_NEEDS_EXTRACTOR = "needs_extractor"
+        const val ERROR_WEB_PAGE = "web_page"
+        private const val ERROR_START = "start_failed"
 
         /** Keyed by download key; read by the UI on any thread. */
         val statuses = ConcurrentHashMap<String, Status>()
@@ -327,3 +382,30 @@ class DownloadService : Service() {
         }
     }
 }
+
+/** Tells direct file links from pages that only a media extractor can turn into files. */
+object LinkRouter {
+    private val extractorHosts = listOf(
+        "youtube.com", "youtu.be", "youtube-nocookie.com", "vimeo.com", "dailymotion.com",
+        "dai.ly", "twitch.tv", "tiktok.com", "instagram.com", "facebook.com", "fb.watch",
+        "twitter.com", "x.com", "reddit.com", "v.redd.it", "soundcloud.com",
+    )
+
+    fun needsExtractor(url: String): Boolean {
+        val host = Uri.parse(url).host?.lowercase()?.trimEnd('.') ?: return false
+        return extractorHosts.any { host == it || host.endsWith(".$it") }
+    }
+
+    fun looksLikeHtml(file: File): Boolean {
+        val head = ByteArray(4096)
+        val read = file.inputStream().use { it.read(head) }
+        if (read <= 0) return false
+        var text = String(head, 0, read, Charsets.ISO_8859_1).removePrefix("\u00EF\u00BB\u00BF").trimStart()
+        while (text.startsWith("<!--")) text = text.substringAfter("-->", "").trimStart()
+        return listOf("<!doctype html", "<html", "<head").any { text.startsWith(it, ignoreCase = true) }
+    }
+}
+
+/** `optString` turns a JSON null into "null"; this does not. */
+fun JSONObject.textOrNull(name: String): String? =
+    if (isNull(name)) null else getString(name).ifEmpty { null }
