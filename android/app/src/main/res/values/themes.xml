@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="prism_background">#FF0B0F1A</color>
+    <color name="prism_surface">#FF151B2B</color>
+    <color name="prism_accent">#FF7C8CFF</color>
+    <color name="prism_text">#FFF2F4FF</color>
+    <color name="prism_text_muted">#FF9AA3BD</color>
+
+    <style name="Theme.Prism" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/prism_background</item>
+        <item name="android:colorBackground">@color/prism_surface</item>
+        <item name="android:colorPrimary">@color/prism_surface</item>
+        <item name="android:colorAccent">@color/prism_accent</item>
+        <item name="android:textColorPrimary">@color/prism_text</item>
+        <item name="android:textColorSecondary">@color/prism_text_muted</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
