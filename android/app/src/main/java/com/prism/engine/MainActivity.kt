@@ -61,7 +61,16 @@ private object Palette {
     val bad = Color.parseColor("#FF7A8A")
 }
 
-private data class Download(val key: String, val name: String, val status: DownloadService.Status)
+private data class Download(
+    val key: String,
+    val name: String,
+    val url: String,
+    val status: DownloadService.Status,
+) {
+    /** Refused as not being a file: retrying the same way cannot help. */
+    val blocked = status.errorCode == DownloadService.ERROR_NEEDS_EXTRACTOR ||
+        status.errorCode == DownloadService.ERROR_WEB_PAGE
+}
 
 private data class Finished(val name: String, val size: Long, val modified: Long)
 
@@ -386,12 +395,33 @@ class MainActivity : Activity() {
 
     private fun resumeUnfinished() {
         model.downloads
-            .filter { it.status.state == "paused" || it.status.state == "failed" }
+            .filter { (it.status.state == "paused" || it.status.state == "failed") && !it.blocked }
             .forEach { command(DownloadService.ACTION_START, it.key) }
     }
 
     private fun command(action: String, key: String) {
         DownloadService.send(this, action) { putExtra(DownloadService.EXTRA_KEY, key) }
+    }
+
+    private fun savePage(key: String) {
+        DownloadService.send(this, DownloadService.ACTION_START) {
+            putExtra(DownloadService.EXTRA_KEY, key)
+            putExtra(DownloadService.EXTRA_ALLOW_HTML, true)
+        }
+    }
+
+    /** Hands a page link to a browser, or to an extractor such as Seal through the share sheet. */
+    private fun handOff(url: String, share: Boolean) {
+        val intent = if (share) {
+            Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
+        } else {
+            Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        }
+        try {
+            startActivity(Intent.createChooser(intent, if (share) "Share link" else "Open link"))
+        } catch (e: ActivityNotFoundException) {
+            toast("No app can take this link")
+        }
     }
 
     private fun openFile(name: String, share: Boolean) {
@@ -464,18 +494,23 @@ class MainActivity : Activity() {
             // A half-written record keeps its previous value until the next pass.
             runCatching { JSONObject(file.readText()) }.getOrNull()?.let { records[key] = it }
             val record = records[key] ?: return@mapNotNull null
-            // No live status means the process ended while this download was unfinished.
+            // No live status: either it failed, or the process ended while it was unfinished.
+            val failure = record.textOrNull("error_code")
             val status = DownloadService.statuses[key] ?: DownloadService.Status(
-                state = "paused",
-                fileName = record.optString("file_name").ifEmpty { null },
+                state = if (failure == null) "paused" else "failed",
+                fileName = record.textOrNull("file_name"),
                 downloaded = record.optLong("downloaded"),
                 total = record.optLong("total").takeIf { it > 0 },
                 speed = 0,
-                error = null,
+                error = record.textOrNull("error_message"),
+                errorCode = failure,
+                contentType = record.textOrNull("content_type"),
             )
             val url = record.optJSONObject("request")?.optString("url").orEmpty()
-            val name = status.fileName ?: Uri.parse(url).lastPathSegment ?: url
-            Download(key, name, status)
+            val blocked = failure == DownloadService.ERROR_NEEDS_EXTRACTOR ||
+                failure == DownloadService.ERROR_WEB_PAGE
+            val name = if (blocked) url else status.fileName ?: Uri.parse(url).lastPathSegment ?: url
+            Download(key, name, url, status)
         }
         val finished = getExternalFilesDir(null)?.listFiles().orEmpty()
             .filter { it.isFile && !it.name.endsWith(".prismpart") }
@@ -539,7 +574,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.MIDDLE
         }
         protected val detail = label("", 13f, Palette.muted).apply {
-            maxLines = 4
+            maxLines = 6
             ellipsize = TextUtils.TruncateAt.END
         }
     }
@@ -556,8 +591,18 @@ class MainActivity : Activity() {
                 progressBackgroundTintList = ColorStateList.valueOf(Palette.glassEdge)
             }
         private var running = false
+        private var url = ""
         private val toggle = button("Pause") {
             command(if (running) DownloadService.ACTION_PAUSE else DownloadService.ACTION_START, key)
+        }
+        private val remove = button("Cancel") { command(DownloadService.ACTION_CANCEL, key) }
+        private val savePageButton = button("Save page anyway") { savePage(key) }
+        private val linkRow = row().apply {
+            addView(button("Open link") { handOff(url, false) }, LinearLayout.LayoutParams(0, dp(44), 1f))
+            addView(
+                button("Share to extractor") { handOff(url, true) },
+                LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(8) },
+            )
         }
 
         init {
@@ -565,25 +610,36 @@ class MainActivity : Activity() {
             view.addView(chip, wrap().apply { topMargin = dp(8) })
             view.addView(progress, fill(top = 8))
             view.addView(detail, fill(top = 4))
+            view.addView(linkRow, fill(top = 12))
+            view.addView(savePageButton, fill(dp(44), top = 8))
             view.addView(row().apply {
-                addView(toggle, LinearLayout.LayoutParams(0, dp(44), 1f))
-                addView(
-                    button("Cancel") { command(DownloadService.ACTION_CANCEL, key) },
-                    LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(8) },
-                )
-            }, fill(top = 12))
+                addView(toggle, LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) })
+                addView(remove, LinearLayout.LayoutParams(0, dp(44), 1f))
+            }, fill(top = 8))
         }
 
         fun bind(item: Download) {
             val status = item.status
-            running = status.state !in setOf("paused", "failed")
+            val failed = status.state == "failed"
+            running = status.state != "paused" && !failed
+            url = item.url
             title.text = item.name
             toggle.text = when (status.state) {
                 "paused" -> "Resume"
                 "failed" -> "Retry"
                 else -> "Pause"
             }
-            val state = status.state.replaceFirstChar { it.uppercase() }
+            toggle.visibility = if (item.blocked) View.GONE else View.VISIBLE
+            remove.text = if (failed) "Remove" else "Cancel"
+            linkRow.visibility = if (item.blocked) View.VISIBLE else View.GONE
+            savePageButton.visibility =
+                if (status.errorCode == DownloadService.ERROR_WEB_PAGE) View.VISIBLE else View.GONE
+
+            val state = when (status.errorCode) {
+                DownloadService.ERROR_NEEDS_EXTRACTOR -> "Needs media extractor"
+                DownloadService.ERROR_WEB_PAGE -> "Web page, not a file"
+                else -> status.state.replaceFirstChar { it.uppercase() }
+            }
             val speed = if (status.speed > 0) " · ${bytes(status.speed)}/s" else ""
             chip.text = state + speed
             chip.background = rounded(
@@ -595,10 +651,16 @@ class MainActivity : Activity() {
                 12,
             )
             val total = status.total?.takeIf { it > 0 }
+            progress.visibility = if (failed) View.GONE else View.VISIBLE
             progress.isIndeterminate = total == null && running
             progress.progress = total?.let { (status.downloaded * 1000 / it).toInt() } ?: 0
             val size = total?.let { "${bytes(status.downloaded)} of ${bytes(it)}" } ?: bytes(status.downloaded)
-            detail.text = status.error?.let { "$size\n$it" } ?: size
+            detail.text = listOfNotNull(
+                size.takeIf { !failed },
+                status.contentType?.let { "Content type: $it" },
+                status.error,
+            ).joinToString("\n")
+            detail.setTextColor(if (failed) Palette.bad else Palette.muted)
         }
     }
 
