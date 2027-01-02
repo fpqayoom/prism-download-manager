@@ -17,6 +17,7 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -28,6 +29,16 @@ import java.util.concurrent.TimeUnit
  * long as the process. All fields below the executor are confined to its thread.
  */
 class DownloadService : Service() {
+    /** What the UI shows for an unfinished download in this process. */
+    data class Status(
+        val state: String,
+        val fileName: String?,
+        val downloaded: Long,
+        val total: Long?,
+        val speed: Long,
+        val error: String?,
+    )
+
     private val worker = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
     private lateinit var wakeLock: PowerManager.WakeLock
@@ -77,6 +88,7 @@ class DownloadService : Service() {
             // Make every job durable first, then stop the transfers.
             active.forEach { (key, id) -> guarded { saveResume(key, NativeEngine.checkpoint(id)) } }
             active.forEach { (key, id) -> guarded { saveResume(key, NativeEngine.pause(id)) } }
+            active.keys.forEach { markPaused(it) }
             active.clear()
             main.post { finishService() }
         }
@@ -86,6 +98,7 @@ class DownloadService : Service() {
         main.removeCallbacksAndMessages(null)
         worker.execute {
             active.forEach { (key, id) -> guarded { saveResume(key, NativeEngine.pause(id)) } }
+            active.keys.forEach { markPaused(it) }
             active.clear()
             if (wakeLock.isHeld) wakeLock.release()
         }
@@ -109,9 +122,22 @@ class DownloadService : Service() {
             JSONObject().put("request", request).also { writeRecord(key, it) }
         }
 
-        NativeEngine.init(applicationContext)
-        val resume = record.optString("resume").ifEmpty { null }
-        active[key] = NativeEngine.start(record.getJSONObject("request").toString(), resume)
+        statuses[key] = Status(
+            state = "probing",
+            fileName = record.optString("file_name").ifEmpty { null },
+            downloaded = record.optLong("downloaded"),
+            total = record.optLong("total").takeIf { it > 0 },
+            speed = 0,
+            error = null,
+        )
+        try {
+            NativeEngine.init(applicationContext)
+            val resume = record.optString("resume").ifEmpty { null }
+            active[key] = NativeEngine.start(record.getJSONObject("request").toString(), resume)
+        } catch (e: Exception) {
+            statuses[key]?.let { statuses[key] = it.copy(state = "failed", error = e.message) }
+            throw e
+        }
         // Released when idle; the timeout only guards against a leak.
         wakeLock.acquire(WAKE_LOCK_LIMIT_MS)
     }
@@ -120,6 +146,11 @@ class DownloadService : Service() {
         val id = active.remove(key) ?: return
         // Not followed by NativeEngine.cancel: that would delete the part file.
         saveResume(key, NativeEngine.pause(id))
+        markPaused(key)
+    }
+
+    private fun markPaused(key: String) {
+        statuses[key]?.let { statuses[key] = it.copy(state = "paused", speed = 0) }
     }
 
     private fun cancel(key: String) {
@@ -132,6 +163,7 @@ class DownloadService : Service() {
             if (resume.isNotEmpty()) File(JSONObject(resume).getString("part_path")).delete()
         }
         recordFile(key).delete()
+        statuses.remove(key)
     }
 
     private fun poll() {
@@ -147,14 +179,26 @@ class DownloadService : Service() {
             downloaded += snapshot.getLong("downloaded")
             if (snapshot.isNull("total")) totalKnown = false else total += snapshot.getLong("total")
 
+            statuses[key] = Status(
+                state = snapshot.getString("state"),
+                fileName = if (snapshot.isNull("file_name")) null else snapshot.getString("file_name"),
+                downloaded = snapshot.getLong("downloaded"),
+                total = if (snapshot.isNull("total")) null else snapshot.getLong("total"),
+                speed = snapshot.getLong("speed"),
+                error = if (status.isNull("error")) null else status.get("error").toString(),
+            )
+
             when {
                 !status.isNull("completed") -> {
                     recordFile(key).delete()
+                    statuses.remove(key)
                     release(key, id)
                 }
                 !status.isNull("error") -> {
                     Log.w(TAG, "download $key failed: ${status.get("error")}")
                     // The record stays, so the download can be retried.
+                    saveResume(key, NativeEngine.checkpoint(id))
+                    statuses[key]?.let { statuses[key] = it.copy(state = "failed", speed = 0) }
                     release(key, id)
                 }
                 ticks % CHECKPOINT_TICKS == 0 -> saveResume(key, NativeEngine.checkpoint(id))
@@ -240,6 +284,12 @@ class DownloadService : Service() {
     private fun saveResume(key: String, resume: String?) {
         if (resume == null) return
         val record = readRecord(key) ?: return
+        // Kept so the UI can describe the download after the process has gone.
+        statuses[key]?.let {
+            record.putOpt("file_name", it.fileName)
+            record.put("downloaded", it.downloaded)
+            record.putOpt("total", it.total)
+        }
         writeRecord(key, record.put("resume", resume))
     }
 
@@ -259,6 +309,9 @@ class DownloadService : Service() {
         const val EXTRA_KEY = "key"
         const val EXTRA_URL = "url"
         const val EXTRA_FILE_NAME = "file_name"
+
+        /** Keyed by download key; read by the UI on any thread. */
+        val statuses = ConcurrentHashMap<String, Status>()
 
         private const val TAG = "PrismDownload"
         private const val CHANNEL = "downloads"
